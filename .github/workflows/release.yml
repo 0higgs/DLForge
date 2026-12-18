@@ -105,14 +105,13 @@ jobs:
           if ($source.Count -ne 1 -or $sourceHash.Count -ne 1) { throw "Unable to resolve FFmpeg release assets." }
           $notesPath = Join-Path $env:RUNNER_TEMP "dlforge-release-notes.md"
           @(
-            "本次更新修复失效代理导致的解析失败：",
+            "本次更新补齐 yt-dlp 核心更新的网络自恢复：",
             "",
-            "- 代理端口拒绝连接时，不再直接显示冗长的英文异常",
-            "- 自动移除启动器遗留的 HTTP_PROXY、HTTPS_PROXY 等失效进程代理",
-            "- 依次尝试 Windows 当前网络设置和一次直连",
-            "- 解析成功后，下载任务继续使用同一条可用网络线路",
-            "- 三种线路均失败时，明确提示启动代理软件或关闭 Windows 失效代理",
-            "- 保留 v0.5.4 的 PATH 隔离、内置 Deno 和 yt-dlp 安全自动更新功能",
+            "- 更新检查与内核下载不再被失效的 127.0.0.1 本地代理阻断",
+            "- 自动尝试 Windows 当前代理设置和直连，并记住可用线路",
+            "- 使用 yt-dlp 官方稳定版 Release 跳转，避免共享代理出口触发 GitHub API 限流",
+            "- 三种线路均失败时，显示简短、明确的中文操作建议",
+            "- 保留 v0.5.5 的视频解析与下载代理自恢复功能",
             "",
             "安装包为完全离线版本，内置 Python 运行时、yt-dlp、Deno、FFmpeg 和 ffprobe，目标电脑无需配置环境。"
           ) | Set-Content -LiteralPath $notesPath -Encoding utf8

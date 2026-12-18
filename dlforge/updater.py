@@ -1,26 +1,90 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 import subprocess
 import tempfile
 import threading
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from .engine import subprocess_environment, tool_path
 
 
-RELEASE_API = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
+LATEST_RELEASE_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest"
+OFFICIAL_RELEASE_PATH = "/yt-dlp/yt-dlp/releases/tag/"
 OFFICIAL_DOWNLOAD_PREFIX = "https://github.com/yt-dlp/yt-dlp/releases/download/"
 USER_AGENT = "DLForge yt-dlp updater (+https://github.com/0higgs/DLForge)"
 MAX_CHECKSUM_BYTES = 256 * 1024
 MAX_EXECUTABLE_BYTES = 100 * 1024 * 1024
+
+
+class ResilientUrlOpener:
+    """Open update URLs without getting trapped by a stale local proxy."""
+
+    def __init__(self, routes: list[tuple[str, Callable]] | None = None):
+        self._routes = routes or self._default_routes()
+        self._selected_route: str | None = None
+
+    @staticmethod
+    def _default_routes() -> list[tuple[str, Callable]]:
+        routes: list[tuple[str, Callable]] = [("configured", urllib.request.urlopen)]
+
+        # urllib normally lets HTTP(S)_PROXY override the Windows Internet
+        # Settings proxy.  Build an explicit registry-backed opener so a
+        # launcher-provided, stopped localhost proxy cannot mask the current
+        # Windows setting.
+        registry_reader = getattr(urllib.request, "getproxies_registry", None)
+        if callable(registry_reader):
+            try:
+                windows_proxies = registry_reader()
+            except OSError:
+                windows_proxies = {}
+            if windows_proxies:
+                windows_opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler(windows_proxies)
+                )
+                routes.append(("windows", windows_opener.open))
+
+        direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        routes.append(("direct", direct_opener.open))
+        return routes
+
+    @property
+    def selected_route(self) -> str | None:
+        return self._selected_route
+
+    def open(self, request: urllib.request.Request, timeout: float = 12):
+        routes = list(self._routes)
+        if self._selected_route:
+            routes.sort(key=lambda item: item[0] != self._selected_route)
+
+        for _name, opener in routes:
+            try:
+                response = opener(request, timeout=timeout)
+                self._selected_route = _name
+                return response
+            except Exception as exc:
+                if not self._retryable_connection_error(exc):
+                    raise
+
+        raise RuntimeError(
+            "无法连接 yt-dlp 更新服务器。请启动代理软件，或关闭 Windows 中的失效代理后重试。"
+        )
+
+    @staticmethod
+    def _retryable_connection_error(exc: Exception) -> bool:
+        if isinstance(exc, urllib.error.HTTPError):
+            return False
+        return isinstance(
+            exc,
+            (urllib.error.URLError, TimeoutError, ConnectionError, OSError),
+        )
 
 
 @dataclass(frozen=True)
@@ -69,25 +133,25 @@ def _read_limited(response, limit: int) -> bytes:
 
 
 def fetch_latest_release(opener: Callable | None = None) -> YtDlpRelease:
-    with _open(opener, _request(RELEASE_API), 12) as response:
-        payload = json.loads(_read_limited(response, 2 * 1024 * 1024).decode("utf-8"))
+    # GitHub's /releases/latest redirect selects the latest stable release and
+    # does not consume the unauthenticated REST API rate limit shared by many
+    # users on the same proxy exit IP.
+    with _open(opener, _request(LATEST_RELEASE_URL), 12) as response:
+        final_url = response.geturl()
 
-    if payload.get("draft") or payload.get("prerelease"):
-        raise RuntimeError("yt-dlp 最新版本不是稳定正式版。")
-    version = str(payload.get("tag_name") or "").strip().lstrip("v")
+    parsed = urlparse(final_url)
+    if parsed.scheme != "https" or parsed.netloc.lower() != "github.com":
+        raise RuntimeError("yt-dlp 最新版本跳转到了非官方地址。")
+    if not parsed.path.startswith(OFFICIAL_RELEASE_PATH):
+        raise RuntimeError("无法从 yt-dlp 官方 Release 识别最新版本。")
+    tag_name = unquote(parsed.path[len(OFFICIAL_RELEASE_PATH) :]).strip("/")
+    if not tag_name or "/" in tag_name:
+        raise RuntimeError("无法从 yt-dlp 官方 Release 识别最新版本。")
+    version = tag_name.lstrip("v")
     version_key(version)
-
-    assets = {
-        str(asset.get("name")): str(asset.get("browser_download_url") or "")
-        for asset in payload.get("assets") or []
-    }
-    executable_url = assets.get("yt-dlp.exe", "")
-    checksums_url = assets.get("SHA2-256SUMS", "")
-    expected_prefix = f"{OFFICIAL_DOWNLOAD_PREFIX}{version}/"
-    if not executable_url.startswith(expected_prefix) or not checksums_url.startswith(expected_prefix):
-        raise RuntimeError("yt-dlp 官方 Release 缺少可信的 Windows 更新文件。")
-    if urlparse(executable_url).scheme != "https" or urlparse(checksums_url).scheme != "https":
-        raise RuntimeError("yt-dlp 更新地址不是安全的 HTTPS 地址。")
+    expected_prefix = f"{OFFICIAL_DOWNLOAD_PREFIX}{tag_name}/"
+    executable_url = f"{expected_prefix}yt-dlp.exe"
+    checksums_url = f"{expected_prefix}SHA2-256SUMS"
     return YtDlpRelease(version, executable_url, checksums_url)
 
 
@@ -178,8 +242,13 @@ def install_release(
 
 
 class YtDlpUpdater:
-    def __init__(self, emit: Callable[[dict], None]):
+    def __init__(
+        self,
+        emit: Callable[[dict], None],
+        network: ResilientUrlOpener | None = None,
+    ):
         self.emit = emit
+        self._network = network or ResilientUrlOpener()
         self._lock = threading.Lock()
         self._checking = False
         self._installing = False
@@ -196,7 +265,7 @@ class YtDlpUpdater:
         try:
             executable = tool_path("yt-dlp")
             current = read_ytdlp_version(executable)
-            release = fetch_latest_release()
+            release = fetch_latest_release(self._network.open)
             if is_newer_version(release.version, current):
                 self.emit(
                     {
@@ -226,7 +295,11 @@ class YtDlpUpdater:
     def _install_worker(self, release: YtDlpRelease) -> None:
         self.emit({"type": "core_update_started", "version": release.version})
         try:
-            version = install_release(release, tool_path("yt-dlp"))
+            version = install_release(
+                release,
+                tool_path("yt-dlp"),
+                opener=self._network.open,
+            )
             self.emit({"type": "core_update_installed", "version": version})
         except Exception as exc:
             self.emit({"type": "core_update_error", "message": str(exc)})
