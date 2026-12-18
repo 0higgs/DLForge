@@ -105,13 +105,14 @@ jobs:
           if ($source.Count -ne 1 -or $sourceHash.Count -ne 1) { throw "Unable to resolve FFmpeg release assets." }
           $notesPath = Join-Path $env:RUNNER_TEMP "dlforge-release-notes.md"
           @(
-            "本次更新修复 Windows 解析失败并补齐 YouTube 所需运行环境：",
+            "本次更新修复失效代理导致的解析失败：",
             "",
-            "- 修复系统 PATH 含 Microsoft Store Python 等不受信任装入点时的 WinError 448",
-            "- 解析和下载子进程不再继承用户 PATH 或外部 Python 环境",
-            "- 内置并固定 Deno 2.9.8，显式提供给 yt-dlp 处理 YouTube JavaScript 挑战",
-            "- Deno 官方压缩包经过固定 SHA-256 校验，并随包附带 MIT 许可证",
-            "- 保留 v0.5.3 的 yt-dlp 官方稳定版自动检查与安全更新功能",
+            "- 代理端口拒绝连接时，不再直接显示冗长的英文异常",
+            "- 自动移除启动器遗留的 HTTP_PROXY、HTTPS_PROXY 等失效进程代理",
+            "- 依次尝试 Windows 当前网络设置和一次直连",
+            "- 解析成功后，下载任务继续使用同一条可用网络线路",
+            "- 三种线路均失败时，明确提示启动代理软件或关闭 Windows 失效代理",
+            "- 保留 v0.5.4 的 PATH 隔离、内置 Deno 和 yt-dlp 安全自动更新功能",
             "",
             "安装包为完全离线版本，内置 Python 运行时、yt-dlp、Deno、FFmpeg 和 ffprobe，目标电脑无需配置环境。"
           ) | Set-Content -LiteralPath $notesPath -Encoding utf8

@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.5.5 - 2026-11-23
+
+- Added automatic recovery from stale `HTTP_PROXY`, `HTTPS_PROXY`, and related
+  process-level proxy environment variables.
+- When a proxy connection is refused, DLForge now retries with the current
+  Windows network/proxy settings and then attempts a direct connection once.
+- The successful connection mode is retained for the subsequent download so
+  parsing and downloading use the same route.
+- Replaced raw proxy stack traces with actionable Chinese guidance when the
+  configured proxy, Windows network route, and direct connection all fail.
+- Added regression tests for proxy-environment cleanup, Windows-network retry,
+  direct fallback, download route persistence, and the final error message.
+
 ## v0.5.4 - 2026-11-23
 
 - Fixed Windows `WinError 448` during parsing when the user's `PATH` contains a

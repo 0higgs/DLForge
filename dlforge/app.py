@@ -694,7 +694,13 @@ class DLForgeApp(ctk.CTk):
             self._show_entries(entries)
             if event.get("thumbnail"):
                 self._load_thumbnail_async(event["thumbnail"])
-            self._show_toast("视频信息解析完成", "success")
+            fallback = event.get("connection_fallback")
+            if fallback == "system_proxy":
+                self._show_toast("原代理不可用，已切换到 Windows 当前网络设置", "warning")
+            elif fallback == "direct":
+                self._show_toast("代理不可用，已自动切换直连", "warning")
+            else:
+                self._show_toast("视频信息解析完成", "success")
             self.after(120, self._maybe_show_pending_core_update)
         elif kind == "thumbnail_bytes":
             self._apply_thumbnail(event["data"])
