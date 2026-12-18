@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.5.6 - 2026-12-18
+
+- Extended stale-proxy recovery to the yt-dlp core update checker and
+  downloader.
+- The updater now retries with the current Windows proxy configuration and a
+  direct connection, then remembers the successful route for all update files.
+- Replaced the GitHub REST API check with the official stable Release redirect
+  to avoid shared proxy exit IPs exhausting the unauthenticated API quota.
+- Added concise Chinese guidance when every update route is unavailable.
+- Added regression tests and a real check with an injected dead localhost
+  proxy.
+
 ## v0.5.5 - 2026-11-23
 
 - Added automatic recovery from stale `HTTP_PROXY`, `HTTPS_PROXY`, and related
