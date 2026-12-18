@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -76,6 +77,92 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(Path(environment["PATH"].split(os.pathsep)[0]).name.lower(), "tools")
         self.assertNotIn("PYTHONHOME", environment)
         self.assertNotIn("PYTHONPATH", environment)
+
+    def test_subprocess_environment_can_remove_stale_proxy_variables(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HTTPS_PROXY": "http://127.0.0.1:7900",
+                "http_proxy": "http://127.0.0.1:7900",
+                "NO_PROXY": "localhost",
+                "DLFORGE_KEEP": "yes",
+            },
+            clear=True,
+        ):
+            inherited = subprocess_environment()
+            cleaned = subprocess_environment(ignore_proxy_environment=True)
+        self.assertEqual(inherited["HTTPS_PROXY"], "http://127.0.0.1:7900")
+        self.assertNotIn("HTTPS_PROXY", cleaned)
+        self.assertNotIn("http_proxy", cleaned)
+        self.assertNotIn("NO_PROXY", cleaned)
+        self.assertEqual(cleaned["DLFORGE_KEEP"], "yes")
+
+    def test_proxy_failure_retries_with_current_windows_network_settings(self):
+        proxy_failure = subprocess.CompletedProcess(
+            [], 1, b"", b"ERROR: Unable to connect to proxy; WinError 10061"
+        )
+        success = subprocess.CompletedProcess(
+            [], 0, json.dumps({"title": "Recovered", "uploader": "Tester"}).encode(), b""
+        )
+        with (
+            mock.patch("dlforge.engine.tool_path", side_effect=lambda name: f"C:/tools/{name}.exe"),
+            mock.patch.object(self.engine, "_run_inspection", side_effect=[proxy_failure, success]) as run,
+        ):
+            self.engine._inspect_worker("https://example.com/video")
+        self.assertEqual(run.call_count, 2)
+        self.assertTrue(run.call_args_list[1].kwargs["ignore_proxy_environment"])
+        self.assertTrue(self.engine._ignore_proxy_environment)
+        self.assertFalse(self.engine._direct_connection)
+        self.assertEqual(self.events[-1]["type"], "metadata")
+        self.assertEqual(self.events[-1]["connection_fallback"], "system_proxy")
+
+    def test_proxy_failure_uses_direct_connection_as_final_fallback(self):
+        proxy_failure = subprocess.CompletedProcess(
+            [], 1, b"", b"ERROR: Unable to connect to proxy; WinError 10061"
+        )
+        system_failure = subprocess.CompletedProcess([], 1, b"", b"ERROR: connection reset")
+        success = subprocess.CompletedProcess(
+            [], 0, json.dumps({"title": "Direct", "uploader": "Tester"}).encode(), b""
+        )
+        with (
+            mock.patch("dlforge.engine.tool_path", side_effect=lambda name: f"C:/tools/{name}.exe"),
+            mock.patch.object(
+                self.engine, "_run_inspection", side_effect=[proxy_failure, system_failure, success]
+            ) as run,
+        ):
+            self.engine._inspect_worker("https://example.com/video")
+            download_command = self.engine._build_command(
+                DownloadOptions("https://example.com/video", Path("out"), "best")
+            )
+        direct_command = run.call_args_list[2].args[0]
+        self.assertEqual(direct_command[1:3], ["--proxy", ""])
+        self.assertTrue(run.call_args_list[2].kwargs["ignore_proxy_environment"])
+        self.assertTrue(self.engine._direct_connection)
+        self.assertEqual(self.events[-1]["connection_fallback"], "direct")
+        self.assertEqual(download_command[1:3], ["--proxy", ""])
+
+    def test_proxy_and_direct_failure_returns_actionable_message(self):
+        failures = [
+            subprocess.CompletedProcess([], 1, b"", b"ERROR: Unable to connect to proxy; WinError 10061"),
+            subprocess.CompletedProcess([], 1, b"", b"ERROR: current Windows proxy refused"),
+            subprocess.CompletedProcess([], 1, b"", b"ERROR: direct connection reset"),
+        ]
+        with (
+            mock.patch("dlforge.engine.tool_path", side_effect=lambda name: f"C:/tools/{name}.exe"),
+            mock.patch.object(self.engine, "_run_inspection", side_effect=failures),
+        ):
+            self.engine._inspect_worker("https://example.com/video")
+        message = self.events[-1]["message"]
+        self.assertEqual(self.events[-1]["type"], "inspect_error")
+        self.assertIn("代理配置无法连接", message)
+        self.assertIn("启动代理软件", message)
+        self.assertIn("直连", message)
+
+    def test_proxy_diagnostic_is_compacted_for_the_error_card(self):
+        detail = "ERROR: " + "x" * 500
+        compact = self.engine._compact_error(detail)
+        self.assertLessEqual(len(compact), 180)
+        self.assertTrue(compact.endswith("..."))
 
     def test_ytdlp_commands_use_private_deno_runtime(self):
         with mock.patch("dlforge.engine.tool_path", side_effect=lambda name: f"C:/tools/{name}.exe"):

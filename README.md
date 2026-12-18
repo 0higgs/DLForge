@@ -48,6 +48,7 @@ Most yt-dlp GUIs are web wrappers or Electron apps. DLForge is a **native Window
 - 🔗 **Clipboard auto-detection** — recognizes links inside platform share text and ignores surrounding descriptions
 - 🔄 **Automatic yt-dlp core updates** — official release checks, SHA-256 verification, and safe atomic replacement
 - ▶️ **Full YouTube extraction** — bundled Deno runtime for yt-dlp's JavaScript challenges
+- 🌐 **Proxy failure recovery** — retries with current Windows network settings, then direct access
 - 📋 **Paste & parse** — single videos, playlists, multi-video collections
 - ✅ **Per-episode selection** — download one, selected, or all episodes
 - 🎬 **Bilibili enhancement** — accurate episode titles via B站 API

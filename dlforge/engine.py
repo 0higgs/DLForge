@@ -17,6 +17,13 @@ from typing import Callable
 
 PROGRESS_PREFIX = "DLFORGE_PROGRESS:"
 FILE_PREFIX = "DLFORGE_FILE:"
+PROXY_ENVIRONMENT_VARIABLES = {
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "FTP_PROXY",
+    "NO_PROXY",
+}
 
 
 @dataclass(frozen=True)
@@ -62,7 +69,7 @@ def _bundled_tool_candidates(name: str) -> list[Path]:
     return candidates
 
 
-def subprocess_environment() -> dict[str, str]:
+def subprocess_environment(*, ignore_proxy_environment: bool = False) -> dict[str, str]:
     """Return an isolated environment for bundled media tools.
 
     A downloaded Windows executable may be subject to redirection-trust
@@ -88,6 +95,10 @@ def subprocess_environment() -> dict[str, str]:
         environment["PATH"] = os.pathsep.join(paths)
         environment.pop("PYTHONHOME", None)
         environment.pop("PYTHONPATH", None)
+    if ignore_proxy_environment:
+        for name in tuple(environment):
+            if name.upper() in PROXY_ENVIRONMENT_VARIABLES:
+                environment.pop(name, None)
     return environment
 
 
@@ -121,6 +132,8 @@ class DownloadEngine:
         self._completed_items: set[int] = set()
         self._saved_count = 0
         self._expected_items: tuple[int, ...] = ()
+        self._ignore_proxy_environment = False
+        self._direct_connection = False
 
     def inspect(self, url: str) -> None:
         threading.Thread(target=self._inspect_worker, args=(url,), daemon=True).start()
@@ -128,6 +141,9 @@ class DownloadEngine:
     def _inspect_worker(self, url: str) -> None:
         self.emit({"type": "inspect_started"})
         try:
+            self._ignore_proxy_environment = False
+            self._direct_connection = False
+            connection_fallback: str | None = None
             command = [
                 tool_path("yt-dlp"),
                 "--ignore-config",
@@ -139,19 +155,47 @@ class DownloadEngine:
                 "--flat-playlist",
                 url,
             ]
-            result = subprocess.run(
-                command,
-                capture_output=True,
-                startupinfo=_startupinfo(),
-                env=subprocess_environment(),
-                timeout=45,
-            )
+            result = self._run_inspection(command)
             if result.returncode != 0:
-                raise RuntimeError(self._last_error(decode_subprocess_output(result.stderr)))
+                proxy_error = decode_subprocess_output(result.stderr)
+                if not self._is_proxy_connection_error(proxy_error):
+                    raise RuntimeError(self._last_error(proxy_error))
+
+                # A launcher or a stopped proxy client may leave stale
+                # HTTP(S)_PROXY values in DLForge's process.  Retry without
+                # those values first so Windows' current proxy setting can be
+                # used, then make one final direct-connection attempt.
+                self._ignore_proxy_environment = True
+                result = self._run_inspection(command, ignore_proxy_environment=True)
+                connection_fallback = "system_proxy"
+                if result.returncode != 0:
+                    system_error = decode_subprocess_output(result.stderr)
+                    direct_command = [command[0], "--proxy", "", *command[1:]]
+                    result = self._run_inspection(direct_command, ignore_proxy_environment=True)
+                    self._direct_connection = True
+                    connection_fallback = "direct"
+                    if result.returncode != 0:
+                        direct_error = decode_subprocess_output(result.stderr)
+                        raise RuntimeError(self._proxy_failure_message(proxy_error, system_error, direct_error))
             data = json.loads(decode_subprocess_output(result.stdout))
-            self.emit(self._metadata_event(data, url))
+            event = self._metadata_event(data, url)
+            if connection_fallback:
+                event["connection_fallback"] = connection_fallback
+            self.emit(event)
         except Exception as exc:
             self.emit({"type": "inspect_error", "message": f"链接解析失败：{exc}"})
+
+    @staticmethod
+    def _run_inspection(
+        command: list[str], *, ignore_proxy_environment: bool = False
+    ) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            command,
+            capture_output=True,
+            startupinfo=_startupinfo(),
+            env=subprocess_environment(ignore_proxy_environment=ignore_proxy_environment),
+            timeout=45,
+        )
 
     def download(self, options: DownloadOptions) -> None:
         with self._lock:
@@ -176,7 +220,7 @@ class DownloadEngine:
                 bufsize=0,
                 startupinfo=_startupinfo(),
                 creationflags=creationflags,
-                env=subprocess_environment(),
+                env=subprocess_environment(ignore_proxy_environment=self._ignore_proxy_environment),
             )
             with self._lock:
                 self._process = process
@@ -235,6 +279,8 @@ class DownloadEngine:
             "--output",
             str(options.output_dir / "%(title).180B [%(id)s].%(ext)s"),
         ]
+        if self._direct_connection:
+            command[1:1] = ["--proxy", ""]
         presets = {
             "best": ["-f", "bv*+ba/b", "--merge-output-format", "mp4"],
             "1080": ["-f", "bv*[height<=1080]+ba/b[height<=1080]", "--merge-output-format", "mp4"],
@@ -392,3 +438,33 @@ class DownloadEngine:
     def _last_error(stderr: str) -> str:
         lines = [line.strip() for line in stderr.splitlines() if line.strip()]
         return lines[-1] if lines else "未知错误"
+
+    @classmethod
+    def _compact_error(cls, stderr: str, limit: int = 180) -> str:
+        error = cls._last_error(stderr)
+        if len(error) <= limit:
+            return error
+        return f"{error[: limit - 3]}..."
+
+    @staticmethod
+    def _is_proxy_connection_error(stderr: str) -> bool:
+        message = stderr.lower()
+        return "proxy" in message and any(
+            marker in message
+            for marker in (
+                "unable to connect",
+                "connection refused",
+                "failed to establish a new connection",
+                "winerror 10061",
+            )
+        )
+
+    @classmethod
+    def _proxy_failure_message(cls, process_error: str, system_error: str, direct_error: str) -> str:
+        return (
+            "检测到代理配置无法连接，DLForge 已自动尝试 Windows 当前网络设置和直连，但都未成功。"
+            "请启动代理软件，或在 Windows“网络和 Internet → 代理”中关闭失效代理后重试。"
+            f" 进程代理：{cls._compact_error(process_error)}"
+            f"；系统网络：{cls._compact_error(system_error)}"
+            f"；直连：{cls._compact_error(direct_error)}"
+        )
